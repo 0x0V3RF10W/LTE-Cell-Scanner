@@ -95,6 +95,8 @@ void print_usage() {
   cout << "      reduce status messages from program" << endl;
   cout << "    -i --device-index N" << endl;
   cout << "      specify which attached RTLSDR device to use" << endl;
+  cout << "    -S --serial serial_number" << endl;
+  cout << "      HackRF serial number for explicit device selection" << endl;
   cout << "    -a --opencl-platform N" << endl;
   cout << "      specify which OpenCL platform to use (default: 0)" << endl;
   cout << "    -g --gain G" << endl;
@@ -169,6 +171,7 @@ void parse_commandline(
   bool & use_recorded_data,
   string & data_dir,
   int & device_index,
+  std::string & serial_str,
   char * record_bin_filename,
   char * load_bin_filename,
   uint16 & opencl_platform,
@@ -191,6 +194,7 @@ void parse_commandline(
   use_recorded_data=false;
   data_dir=".";
   device_index=-1;
+  serial_str = "";
   opencl_platform = 0;
   opencl_device = 0;
   filter_workitem = 32;
@@ -217,6 +221,7 @@ void parse_commandline(
       {"load",         no_argument,       0, 'l'},
       {"data-dir",     required_argument, 0, 'd'},
       {"device-index", required_argument, 0, 'i'},
+      {"serial",       required_argument, 0, 'S'},
       {"opencl-platform", required_argument, 0, 'a'},
       {"gain",         required_argument, 0, 'g'},
       {"opencl-device", required_argument, 0, 'j'},
@@ -229,7 +234,7 @@ void parse_commandline(
     };
     /* getopt_long stores the option index here. */
     int option_index = 0;
-    int c = getopt_long (argc, argv, "hvbs:e:n:tp:c:z:y:rld:i:a:g:j:w:u:m:k:o",
+    int c = getopt_long (argc, argv, "hvbs:e:n:tp:c:z:y:rld:i:S:a:g:j:w:u:m:k:o",
                      long_options, &option_index);
 
     /* Detect the end of the options. */
@@ -349,6 +354,12 @@ void parse_commandline(
         if (device_index<0) {
           cerr << "Error: device index cannot be negative" << endl;
           ABORT(-1);
+        }
+        break;
+      case 'S':
+        serial_str = optarg;
+        if (verbosity >= 1) {
+          cout << "Using HackRF serial: " << serial_str << endl;
         }
         break;
       case 'a':
@@ -682,7 +693,8 @@ int config_hackrf(
   const double & fc,
   hackrf_device * & dev,
   double & fs_programmed,
-  const int16 & gain
+  const int16 & gain,
+  const std::string &serial_str
 ) {
 
   unsigned int lna_gain=40; // default value
@@ -697,11 +709,56 @@ int config_hackrf(
     return(result);
 	}
 
-	result = hackrf_open(&dev);
-	if( result != HACKRF_SUCCESS ) {
-		printf("config_hackrf hackrf_open() failed: %s (%d)\n", hackrf_error_name((hackrf_error)result), result);
-//		ABORT(-1);
-    return(result);
+    // Open device with serial or auto
+    if (!serial_str.empty()) {
+        // Explicit serial
+        result = hackrf_open_by_serial(serial_str.c_str(), &dev);
+        if (result != HACKRF_SUCCESS) {
+            cerr << "Failed to open HackRF by serial '" << serial_str << "': " << hackrf_error_name((enum hackrf_error)result) << endl;
+            return 1;
+        }
+        if (verbosity >= 1) {
+            cout << "Opened HackRF with serial: " << serial_str << endl;
+        }
+    } else {
+        // Auto select free device
+        hackrf_device_list_t *list = hackrf_device_list();
+        if (!list || list->devicecount == 0) {
+            cerr << "No HackRF devices found." << endl;
+            if (list) hackrf_device_list_free(list);
+            return 1;
+        }
+
+        bool opened = false;
+        for (int i = 0; i < list->devicecount; ++i) {
+            const char *serial_candidate = list->serial_numbers[i];
+            if (strlen(serial_candidate) == 0) continue;
+
+            result = hackrf_open_by_serial(serial_candidate, &dev);
+            if (result == HACKRF_SUCCESS) {
+                if (verbosity >= 1) {
+                    cout << "Auto-selected free HackRF with serial: " << serial_candidate << endl;
+                }
+                opened = true;
+                break;
+            } else if (verbosity >= 2) {
+                cout << "Skipped busy HackRF serial: " << serial_candidate << " (" << hackrf_error_name((enum hackrf_error)result) << ")" << endl;
+            }
+        }
+
+        hackrf_device_list_free(list);
+
+        if (!opened) {
+            cerr << "No free HackRF device found. All devices are busy." << endl;
+            result = hackrf_open(&dev);
+            if (result != HACKRF_SUCCESS) {
+                cerr << "Fallback hackrf_open failed: " << hackrf_error_name((enum hackrf_error)result) << endl;
+                return 1;
+            }
+            if (verbosity >= 1) {
+                cout << "Fallback: Opened first available HackRF (may be busy)" << endl;
+            }
+        }
 	}
 
   double sampling_rate =  (FS_LTE/16)*correction;
@@ -930,6 +987,7 @@ int main(
   bool use_recorded_data;
   string data_dir;
   int device_index;
+  std::string serial_str = "";
   char record_bin_filename[256] = {0};
   char load_bin_filename[256] = {0};
   int16  gain;
@@ -942,7 +1000,7 @@ int main(
   bool offset_tuning;
 
   // Get search parameters from user
-  parse_commandline(argc,argv,freq_start,freq_end,num_try,sampling_carrier_twist,ppm,correction,save_cap,use_recorded_data,data_dir,device_index, record_bin_filename, load_bin_filename,opencl_platform,opencl_device,filter_workitem,xcorr_workitem,num_reserve,num_loop,gain,offset_tuning);
+  parse_commandline(argc,argv,freq_start,freq_end,num_try,sampling_carrier_twist,ppm,correction,save_cap,use_recorded_data,data_dir,device_index,serial_str, record_bin_filename, load_bin_filename,opencl_platform,opencl_device,filter_workitem,xcorr_workitem,num_reserve,num_loop,gain,offset_tuning);
 
   // Open the USB device (if necessary).
   dev_type_t::dev_type_t dev_use = dev_type_t::UNKNOWN;
@@ -969,7 +1027,7 @@ int main(
 
     #ifdef HAVE_HACKRF
     offset_tuning = false; // only useful for rtl-sdr
-    if ( config_hackrf(sampling_carrier_twist,correction,device_index,freq_start,hackrf_dev,fs_programmed,gain) == 0 ) {
+    if ( config_hackrf(sampling_carrier_twist,correction,device_index,freq_start,hackrf_dev,fs_programmed,gain, serial_str) == 0 ) {
       dev_use = dev_type_t::HACKRF;
       cout << "HACKRF device FOUND!\n";
     } else {
